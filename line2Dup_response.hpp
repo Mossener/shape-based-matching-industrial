@@ -2,8 +2,10 @@
 #define LINE2DUP_RESPONSE_HPP
 
 #include <opencv2/core.hpp>
+#include "mipp.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -16,6 +18,7 @@ class ResponseLUT {
 public:
     explicit ResponseLUT(const unsigned char* originalLut256) {
         CV_Assert(originalLut256 != nullptr);
+        std::memcpy(lut256_.data(), originalLut256, 256);
         for (int mask = 0; mask < 256; ++mask)
             for (int ori = 0; ori < 8; ++ori)
                 lookup_[mask][ori] = std::max(originalLut256[32*ori+(mask&15)],
@@ -25,16 +28,85 @@ public:
     void linearize(const cv::Mat& spread, std::vector<cv::Mat>& memories, int T) const {
         CV_Assert(spread.dims == 2 && !spread.empty() && spread.type() == CV_8UC1);
         CV_Assert(T > 0 && spread.rows % T == 0 && spread.cols % T == 0);
+        const int memWidth = spread.cols / T;
+        const int memHeight = spread.rows / T;
         const size_t memoryRows = size_t(T)*size_t(T);
-        const size_t memoryCols = size_t(spread.rows/T)*size_t(spread.cols/T);
+        const size_t memoryCols = size_t(memHeight)*size_t(memWidth);
         CV_Assert(memoryRows <= size_t(std::numeric_limits<int>::max()) &&
                   memoryCols <= size_t(std::numeric_limits<int>::max()));
         memories.resize(8);
         for (auto& memory : memories)
             memory.create(int(memoryRows), int(memoryCols), CV_8UC1);
 
-        // A destination row is contiguous: retain eight output pointers while
-        // gathering its source phase. Each source byte is loaded exactly once.
+#if defined(MIPP_SSE) && defined(__SSSE3__)
+        if ((T == 4 || T == 8) && (spread.cols % 16 == 0)) {
+            const __m128i mask0f = _mm_set1_epi8(0x0f);
+            const __m128i shuf4 = _mm_setr_epi8(
+                0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
+            const __m128i shuf8 = _mm_setr_epi8(
+                0, 8,  1, 9,  2, 10,  3, 11,  4, 12,  5, 13,  6, 14,  7, 15);
+            #pragma omp parallel for schedule(static) if(spread.total() >= 65536)
+            for (int ori = 0; ori < 8; ++ori) {
+                const __m128i lut_lo = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(lut256_.data() + 32 * ori));
+                const __m128i lut_hi = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(lut256_.data() + 32 * ori + 16));
+                cv::Mat& mem = memories[ori];
+                if (T == 4) {
+                    for (int sy = 0; sy < 4; ++sy) {
+                        unsigned char* out0 = mem.ptr<unsigned char>(sy * 4 + 0);
+                        unsigned char* out1 = mem.ptr<unsigned char>(sy * 4 + 1);
+                        unsigned char* out2 = mem.ptr<unsigned char>(sy * 4 + 2);
+                        unsigned char* out3 = mem.ptr<unsigned char>(sy * 4 + 3);
+                        for (int y = sy; y < spread.rows; y += 4) {
+                            const unsigned char* src = spread.ptr<unsigned char>(y);
+                            for (int x = 0; x < spread.cols; x += 16) {
+                                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x));
+                                const __m128i lo = _mm_and_si128(v, mask0f);
+                                const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask0f);
+                                const __m128i r = _mm_max_epu8(_mm_shuffle_epi8(lut_lo, lo),
+                                                               _mm_shuffle_epi8(lut_hi, hi));
+                                const __m128i d = _mm_shuffle_epi8(r, shuf4);
+                                alignas(16) unsigned int lanes4[4];
+                                _mm_store_si128(reinterpret_cast<__m128i*>(lanes4), d);
+                                std::memcpy(out0, &lanes4[0], 4); out0 += 4;
+                                std::memcpy(out1, &lanes4[1], 4); out1 += 4;
+                                std::memcpy(out2, &lanes4[2], 4); out2 += 4;
+                                std::memcpy(out3, &lanes4[3], 4); out3 += 4;
+                            }
+                        }
+                    }
+                } else { // T == 8
+                    for (int sy = 0; sy < 8; ++sy) {
+                        unsigned char* out[8];
+                        for (int sx = 0; sx < 8; ++sx)
+                            out[sx] = mem.ptr<unsigned char>(sy * 8 + sx);
+                        for (int y = sy; y < spread.rows; y += 8) {
+                            const unsigned char* src = spread.ptr<unsigned char>(y);
+                            for (int x = 0; x < spread.cols; x += 16) {
+                                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + x));
+                                const __m128i lo = _mm_and_si128(v, mask0f);
+                                const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask0f);
+                                const __m128i r = _mm_max_epu8(_mm_shuffle_epi8(lut_lo, lo),
+                                                               _mm_shuffle_epi8(lut_hi, hi));
+                                const __m128i d = _mm_shuffle_epi8(r, shuf8);
+                                alignas(16) unsigned short lanes[8];
+                                _mm_store_si128(reinterpret_cast<__m128i*>(lanes), d);
+                                for (int sx = 0; sx < 8; ++sx) {
+                                    std::memcpy(out[sx], &lanes[sx], 2);
+                                    out[sx] += 2;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+#endif
+
+        // Generic fallback: A destination row is contiguous: retain eight output
+        // pointers while gathering its source phase.
         int row = 0;
         for (int sy = 0; sy < T; ++sy)
             for (int sx = 0; sx < T; ++sx, ++row) {
@@ -52,6 +124,7 @@ public:
     }
 
 private:
+    std::array<unsigned char, 256> lut256_;
     std::array<std::array<unsigned char,8>,256> lookup_;
 };
 

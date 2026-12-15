@@ -211,6 +211,25 @@ bool ColorGradientPyramid::selectScatteredFeatures(const std::vector<Candidate> 
 *                                                         Color gradient ColorGradient                                                                        *
 \****************************************************************************************/
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+static inline int ctz64(uint64_t x)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return static_cast<int>(idx);
+#else
+    int idx = 0;
+    while ((x & 1ULL) == 0) { x >>= 1; ++idx; }
+    return idx;
+#endif
+}
+
 void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
                         Mat &angle, float threshold, Mat *scratch = nullptr)
 {
@@ -221,72 +240,105 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
     angle.convertTo(quantized_unfiltered, CV_8U, 16.0 / 360.0);
     if (scratch) *scratch = quantized_unfiltered;
 
+    const int rows = angle.rows;
+    const int cols = angle.cols;
     // Zero out top and bottom rows
-    /// @todo is this necessary, or even correct?
-    memset(quantized_unfiltered.ptr(), 0, quantized_unfiltered.cols);
-    memset(quantized_unfiltered.ptr(quantized_unfiltered.rows - 1), 0, quantized_unfiltered.cols);
-    // Zero out first and last columns
-    for (int r = 0; r < quantized_unfiltered.rows; ++r)
-    {
-        quantized_unfiltered(r, 0) = 0;
-        quantized_unfiltered(r, quantized_unfiltered.cols - 1) = 0;
-    }
-
-    // Mask 16 buckets into 8 quantized orientations
-    for (int r = 1; r < angle.rows - 1; ++r)
+    memset(quantized_unfiltered.ptr(), 0, cols);
+    memset(quantized_unfiltered.ptr(rows - 1), 0, cols);
+    // Zero out first and last columns, and mask interior 16 buckets into 8 orientations
+    quantized_unfiltered(0, 0) = 0;
+    quantized_unfiltered(0, cols - 1) = 0;
+    quantized_unfiltered(rows - 1, 0) = 0;
+    quantized_unfiltered(rows - 1, cols - 1) = 0;
+    for (int r = 1; r < rows - 1; ++r)
     {
         uchar *quant_r = quantized_unfiltered.ptr<uchar>(r);
-        for (int c = 1; c < angle.cols - 1; ++c)
+        quant_r[0] = 0;
+        quant_r[cols - 1] = 0;
+        int c = 1;
+#if defined(MIPP_SSE)
+        const __m128i mask7 = _mm_set1_epi8(7);
+        for (; c <= cols - 1 - 16; c += 16)
         {
-            quant_r[c] &= 7;
+            __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(quant_r + c));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(quant_r + c), _mm_and_si128(v, mask7));
         }
+#endif
+        for (; c < cols - 1; ++c)
+            quant_r[c] &= 7;
     }
 
     // Filter the raw quantized image. Only accept pixels where the magnitude is above some
-    // threshold, and there is local agreement on the quantization.
-    quantized_angle = Mat::zeros(angle.size(), CV_8U);
-    for (int r = 1; r < angle.rows - 1; ++r)
-    {
-        float *mag_r = magnitude.ptr<float>(r);
+    // threshold, and there is local agreement (>= 5 of 9 votes) on the quantization.
+    // Reuse quantized_angle buffer across frames instead of reallocating via Mat::zeros.
+    quantized_angle.create(angle.size(), CV_8U);
+    memset(quantized_angle.ptr(0), 0, cols);
+    memset(quantized_angle.ptr(rows - 1), 0, cols);
 
-        for (int c = 1; c < angle.cols - 1; ++c)
+    // SWAR 64-bit histogram: each bin b in [0,7] occupies byte b of a uint64_t.
+    // Max sum per byte is 9; adding 3 sets bit 3 (0x08) iff count >= 5.
+    // Since total votes == 9, at most one bin can have >= 5 votes (strict majority).
+    static const uint64_t VOTE_BIT[8] = {
+        1ULL << 0,  1ULL << 8,  1ULL << 16, 1ULL << 24,
+        1ULL << 32, 1ULL << 40, 1ULL << 48, 1ULL << 56
+    };
+    const size_t qstep = quantized_unfiltered.step1();
+
+    for (int r = 1; r < rows - 1; ++r)
+    {
+        const float *mag_r = magnitude.ptr<float>(r);
+        uchar *dst_r = quantized_angle.ptr<uchar>(r);
+        const uchar *q_prev = quantized_unfiltered.ptr<uchar>(r - 1);
+        const uchar *q_curr = q_prev + qstep;
+        const uchar *q_next = q_curr + qstep;
+        dst_r[0] = 0;
+        dst_r[cols - 1] = 0;
+
+        int c = 1;
+#if defined(MIPP_SSE)
+        const __m128 thresh_v = _mm_set1_ps(threshold);
+        for (; c <= cols - 1 - 4; c += 4)
+        {
+            int mask = _mm_movemask_ps(_mm_cmpgt_ps(_mm_loadu_ps(mag_r + c), thresh_v));
+            if (mask == 0)
+            {
+                dst_r[c] = 0;
+                dst_r[c + 1] = 0;
+                dst_r[c + 2] = 0;
+                dst_r[c + 3] = 0;
+                continue;
+            }
+            for (int k = 0; k < 4; ++k)
+            {
+                if ((mask & (1 << k)) == 0)
+                {
+                    dst_r[c + k] = 0;
+                    continue;
+                }
+                const int cc = c + k;
+                const uint64_t h =
+                    VOTE_BIT[q_prev[cc - 1]] + VOTE_BIT[q_prev[cc]] + VOTE_BIT[q_prev[cc + 1]] +
+                    VOTE_BIT[q_curr[cc - 1]] + VOTE_BIT[q_curr[cc]] + VOTE_BIT[q_curr[cc + 1]] +
+                    VOTE_BIT[q_next[cc - 1]] + VOTE_BIT[q_next[cc]] + VOTE_BIT[q_next[cc + 1]];
+                const uint64_t ge5 = (h + 0x0303030303030303ULL) & 0x0808080808080808ULL;
+                dst_r[cc] = ge5 ? static_cast<uchar>(1u << (ctz64(ge5) >> 3)) : 0;
+            }
+        }
+#endif
+        for (; c < cols - 1; ++c)
         {
             if (mag_r[c] > threshold)
             {
-                // Compute histogram of quantized bins in 3x3 patch around pixel
-                int histogram[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-
-                uchar *patch3x3_row = &quantized_unfiltered(r - 1, c - 1);
-                histogram[patch3x3_row[0]]++;
-                histogram[patch3x3_row[1]]++;
-                histogram[patch3x3_row[2]]++;
-
-                patch3x3_row += quantized_unfiltered.step1();
-                histogram[patch3x3_row[0]]++;
-                histogram[patch3x3_row[1]]++;
-                histogram[patch3x3_row[2]]++;
-
-                patch3x3_row += quantized_unfiltered.step1();
-                histogram[patch3x3_row[0]]++;
-                histogram[patch3x3_row[1]]++;
-                histogram[patch3x3_row[2]]++;
-
-                // Find bin with the most votes from the patch
-                int max_votes = 0;
-                int index = -1;
-                for (int i = 0; i < 8; ++i)
-                {
-                    if (max_votes < histogram[i])
-                    {
-                        index = i;
-                        max_votes = histogram[i];
-                    }
-                }
-
-                // Only accept the quantization if majority of pixels in the patch agree
-                static const int NEIGHBOR_THRESHOLD = 5;
-                if (max_votes >= NEIGHBOR_THRESHOLD)
-                    quantized_angle.at<uchar>(r, c) = uchar(1 << index);
+                const uint64_t h =
+                    VOTE_BIT[q_prev[c - 1]] + VOTE_BIT[q_prev[c]] + VOTE_BIT[q_prev[c + 1]] +
+                    VOTE_BIT[q_curr[c - 1]] + VOTE_BIT[q_curr[c]] + VOTE_BIT[q_curr[c + 1]] +
+                    VOTE_BIT[q_next[c - 1]] + VOTE_BIT[q_next[c]] + VOTE_BIT[q_next[c + 1]];
+                const uint64_t ge5 = (h + 0x0303030303030303ULL) & 0x0808080808080808ULL;
+                dst_r[c] = ge5 ? static_cast<uchar>(1u << (ctz64(ge5) >> 3)) : 0;
+            }
+            else
+            {
+                dst_r[c] = 0;
             }
         }
     }
@@ -315,11 +367,25 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
         Mat &sobel_dx = buffers.sobel_dx, &sobel_dy = buffers.sobel_dy, &sobel_ag = buffers.sobel_ag;
         Sobel(smoothed, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
         Sobel(smoothed, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
-        // Keep the two products allocated across frames; retain the original
-        // float multiply-then-add order (verified against the frozen source).
-        multiply(sobel_dx, sobel_dx, buffers.magnitude_dx);
-        multiply(sobel_dy, sobel_dy, buffers.magnitude_dy);
-        add(buffers.magnitude_dx, buffers.magnitude_dy, magnitude);
+        // Fused single-pass squared magnitude retaining exact float multiply-then-add order.
+        magnitude.create(src.size(), CV_32F);
+        for (int r = 0; r < src.rows; ++r)
+        {
+            const float *dx_r = sobel_dx.ptr<float>(r);
+            const float *dy_r = sobel_dy.ptr<float>(r);
+            float *mag_r = magnitude.ptr<float>(r);
+            int c = 0;
+#if defined(MIPP_SSE)
+            for (; c <= src.cols - 4; c += 4)
+            {
+                __m128 x = _mm_loadu_ps(dx_r + c);
+                __m128 y = _mm_loadu_ps(dy_r + c);
+                _mm_storeu_ps(mag_r + c, _mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y)));
+            }
+#endif
+            for (; c < src.cols; ++c)
+                mag_r[c] = dx_r[c] * dx_r[c] + dy_r[c] * dy_r[c];
+        }
         phase(sobel_dx, sobel_dy, sobel_ag, true);
         hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold, &buffers.quantized_unfiltered);
         angle_ori = sobel_ag;
@@ -782,26 +848,36 @@ static void linearize(const Mat &response_map, Mat &linearized, int T)
 *                                                             Linearized similarities                                                                    *
 \****************************************************************************************/
 
-static const unsigned char *accessLinearMemory(const std::vector<Mat> &linear_memories,
-                                               const Feature &f, int T, int W)
+static inline const unsigned char *accessLinearMemory(const std::vector<Mat> &linear_memories,
+                                                      const Feature &f, int T, int W)
 {
     // Retrieve the TxT grid of linear memories associated with the feature label
     const Mat &memory_grid = linear_memories[f.label];
     CV_DbgAssert(memory_grid.rows == T * T);
     CV_DbgAssert(f.x >= 0);
     CV_DbgAssert(f.y >= 0);
-    // The LM we want is at (x%T, y%T) in the TxT grid (stored as the rows of memory_grid)
-    int grid_x = f.x % T;
-    int grid_y = f.y % T;
-    int grid_index = grid_y * T + grid_x;
+    int grid_x, grid_y, lm_x, lm_y;
+    if ((T & (T - 1)) == 0)
+    {
+        const int mask = T - 1;
+        grid_x = f.x & mask;
+        grid_y = f.y & mask;
+        if (T == 4) { lm_x = f.x >> 2; lm_y = f.y >> 2; }
+        else if (T == 8) { lm_x = f.x >> 3; lm_y = f.y >> 3; }
+        else { lm_x = f.x / T; lm_y = f.y / T; }
+    }
+    else
+    {
+        grid_x = f.x % T;
+        grid_y = f.y % T;
+        lm_x = f.x / T;
+        lm_y = f.y / T;
+    }
+    const int grid_index = grid_y * T + grid_x;
     CV_DbgAssert(grid_index >= 0);
     CV_DbgAssert(grid_index < memory_grid.rows);
     const unsigned char *memory = memory_grid.ptr(grid_index);
-    // Within the LM, the feature is at (x/T, y/T). W is the "width" of the LM, the
-    // input image width decimated by T.
-    int lm_x = f.x / T;
-    int lm_y = f.y / T;
-    int lm_index = lm_y * W + lm_x;
+    const int lm_index = lm_y * W + lm_x;
     CV_DbgAssert(lm_index >= 0);
     CV_DbgAssert(lm_index < memory_grid.cols);
     return memory + lm_index;
@@ -827,7 +903,8 @@ static void similarity(const std::vector<Mat> &linear_memories, const Template &
 
     int template_positions = span_y * W + span_x + 1; // why add 1?
 
-    dst = Mat::zeros(H, W, CV_16U);
+    dst.create(H, W, CV_16U);
+    dst.setTo(0);
     short *dst_ptr = dst.ptr<short>();
     mipp::Reg<uint8_t> zero_v(uint8_t(0));
 
@@ -866,7 +943,8 @@ static void similarityLocal(const std::vector<Mat> &linear_memories, const Templ
     CV_Assert(templ.features.size() < 8192);
 
     int W = size.width / T;
-    dst = Mat::zeros(16, 16, CV_16U);
+    dst.create(16, 16, CV_16U);
+    dst.setTo(0);
 
     int offset_x = (center.x / T - 8) * T;
     int offset_y = (center.y / T - 8) * T;
@@ -887,7 +965,7 @@ static void similarityLocal(const std::vector<Mat> &linear_memories, const Templ
 
             if(mipp::N<uint8_t>() > 32){ //512 bits SIMD
                 for (int row = 0; row < 16; row += mipp::N<int16_t>()/16){
-                    mipp::Reg<int16_t> dst_v((int16_t*)dst_ptr + row*16);
+                    mipp::Reg<int16_t> dst_v((int16_t*)dst_ptr);
 
                     // load lm_ptr, 16 bytes once, for half
                     uint8_t local_v[mipp::N<uint8_t>()] = {0};
@@ -954,7 +1032,8 @@ static void similarity_64(const std::vector<Mat> &linear_memories, const Templat
 
     /// @todo In old code, dst is buffer of size m_U. Could make it something like
     /// (span_x)x(span_y) instead?
-    dst = Mat::zeros(H, W, CV_8U);
+    dst.create(H, W, CV_8U);
+    dst.setTo(0);
     uchar *dst_ptr = dst.ptr<uchar>();
 
     // Compute the similarity measure for this template by accumulating the contribution of
@@ -995,7 +1074,8 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
 
     // Compute the similarity map in a 16x16 patch around center
     int W = size.width / T;
-    dst = Mat::zeros(16, 16, CV_8U);
+    dst.create(16, 16, CV_8U);
+    dst.setTo(0);
 
     // Offset each feature point by the requested center. Further adjust to (-8,-8) from the
     // center to get the top-left corner of the 16x16 patch.
@@ -1055,26 +1135,158 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
 \****************************************************************************************/
 
 #if defined(MIPP_SSE)
-static detail::LocalMaximum similarityLocalMaximum(
+static void searchCoarseSSE(
     const std::vector<Mat>& linear_memories, const Template& templ,
-    Size size, int T, Point center, std::vector<const unsigned char*>& streams)
+    Size size, int T, float threshold,
+    const std::string& class_id, int template_id,
+    std::vector<Match>& candidates,
+    std::vector<const unsigned char*>& streams)
 {
+    const int total_features = static_cast<int>(templ.features.size());
+    CV_Assert(total_features < 8192);
+    if (total_features == 0) return;
+
+    const unsigned min_raw = detail::minRawGreaterThan(total_features, threshold);
     const int W = size.width / T;
-    const int offset_x = (center.x / T - 8) * T;
-    const int offset_y = (center.y / T - 8) * T;
+    const int H = size.height / T;
+    const int wf = (templ.width - 1) / T + 1;
+    const int hf = (templ.height - 1) / T + 1;
+    const int span_x = W - wf;
+    const int span_y = H - hf;
+    const int template_positions = span_y * W + span_x + 1;
+    if (template_positions <= 0) return;
+
     streams.clear();
     streams.reserve(templ.features.size());
-    for (const auto& original : templ.features) {
-        Feature f = original;
-        f.x += offset_x;
-        f.y += offset_y;
-        // Keep the original adjusted-coordinate check, including negative
-        // source features and undersized-image clamping behavior.
-        if (f.x < 0 || f.y < 0 || f.x >= size.width || f.y >= size.height) continue;
+    for (const auto& f : templ.features) {
+        if (f.x < 0 || f.x >= size.width || f.y < 0 || f.y >= size.height)
+            continue;
         streams.push_back(accessLinearMemory(linear_memories, f, T, W));
     }
+    const std::size_t valid_count = streams.size();
+    if (valid_count == 0 || valid_count * 4 < min_raw) return;
+
+    const unsigned char* const* sptr = streams.data();
+    const int offset = T / 2 + (T % 2 - 1);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i min_raw_m1 = _mm_set1_epi16(static_cast<short>(min_raw > 0 ? min_raw - 1 : -1));
+
+    int j = 0;
+    for (; j <= template_positions - 16; j += 16) {
+        __m128i low = zero, high = zero;
+        bool pruned = false;
+        if (valid_count < 64) {
+            __m128i acc8 = zero;
+            for (std::size_t i = 0; i < valid_count; ++i) {
+                acc8 = _mm_add_epi8(acc8, _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(sptr[i] + j)));
+            }
+            low = _mm_unpacklo_epi8(acc8, zero);
+            high = _mm_unpackhi_epi8(acc8, zero);
+        } else {
+            std::size_t i = 0;
+            while (i < valid_count) {
+                const std::size_t batch = (valid_count - i < 63) ? (valid_count - i) : 63;
+                __m128i acc8 = zero;
+                for (std::size_t k = 0; k < batch; ++k) {
+                    acc8 = _mm_add_epi8(acc8, _mm_loadu_si128(
+                        reinterpret_cast<const __m128i*>(sptr[i + k] + j)));
+                }
+                low = _mm_add_epi16(low, _mm_unpacklo_epi8(acc8, zero));
+                high = _mm_add_epi16(high, _mm_unpackhi_epi8(acc8, zero));
+                i += batch;
+                if (i < valid_count) {
+                    const unsigned max_rem = static_cast<unsigned>((valid_count - i) * 4);
+                    if (min_raw > max_rem) {
+                        const unsigned cut = min_raw - max_rem;
+                        if (cut <= 32767) {
+                            const __m128i cut_m1 = _mm_set1_epi16(static_cast<short>(cut - 1));
+                            const __m128i alive = _mm_or_si128(
+                                _mm_cmpgt_epi16(low, cut_m1),
+                                _mm_cmpgt_epi16(high, cut_m1));
+                            if (_mm_movemask_epi8(alive) == 0) {
+                                pruned = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (pruned) continue;
+        const __m128i hits = _mm_or_si128(
+            _mm_cmpgt_epi16(low, min_raw_m1),
+            _mm_cmpgt_epi16(high, min_raw_m1));
+        if (_mm_movemask_epi8(hits) != 0) {
+            alignas(16) unsigned short values[16];
+            _mm_store_si128(reinterpret_cast<__m128i*>(values), low);
+            _mm_store_si128(reinterpret_cast<__m128i*>(values + 8), high);
+            for (int k = 0; k < 16; ++k) {
+                if (values[k] >= min_raw) {
+                    const int pos = j + k;
+                    const int r = pos / W;
+                    const int c = pos - r * W;
+                    const float score = detail::similarityScore(values[k], total_features);
+                    candidates.emplace_back(c * T + offset, r * T + offset, score, class_id, template_id);
+                }
+            }
+        }
+    }
+    for (; j < template_positions; ++j) {
+        unsigned sum = 0;
+        for (std::size_t i = 0; i < valid_count; ++i)
+            sum += sptr[i][j];
+        if (sum >= min_raw) {
+            const int r = j / W;
+            const int c = j - r * W;
+            const float score = detail::similarityScore(sum, total_features);
+            candidates.emplace_back(c * T + offset, r * T + offset, score, class_id, template_id);
+        }
+    }
+}
+
+static detail::LocalMaximum similarityLocalMaximum(
+    const std::vector<Mat>& linear_memories, const Template& templ,
+    Size size, int T, Point center, std::vector<const unsigned char*>& streams,
+    unsigned min_raw_keep = 0)
+{
+    const int W = size.width / T;
+    const int gx = center.x / T - 8;
+    const int gy = center.y / T - 8;
+    const int offset_x = gx * T;
+    const int offset_y = gy * T;
+    streams.clear();
+    streams.reserve(templ.features.size());
+    const int base_lm_offset = gy * W + gx;
+    if (T == 4 || T == 8) {
+        const int mask = T - 1;
+        const int shift = (T == 4) ? 2 : 3;
+        const int min_fx = -offset_x;
+        const int min_fy = -offset_y;
+        const int max_fx = size.width - offset_x;
+        const int max_fy = size.height - offset_y;
+        for (const auto& f : templ.features) {
+            if (f.x < min_fx || f.y < min_fy || f.x >= max_fx || f.y >= max_fy) continue;
+            const int fx = f.x + offset_x;
+            const int fy = f.y + offset_y;
+            const int grid_index = ((fy & mask) << shift) | (fx & mask);
+            const int lm_index = (fy >> shift) * W + (fx >> shift);
+            streams.push_back(linear_memories[f.label].ptr(grid_index) + lm_index);
+        }
+        (void)base_lm_offset;
+    } else {
+        for (const auto& original : templ.features) {
+            Feature f = original;
+            f.x += offset_x;
+            f.y += offset_y;
+            // Keep the original adjusted-coordinate check, including negative
+            // source features and undersized-image clamping behavior.
+            if (f.x < 0 || f.y < 0 || f.x >= size.width || f.y >= size.height) continue;
+            streams.push_back(accessLinearMemory(linear_memories, f, T, W));
+        }
+    }
     return detail::localMaximum16x16(streams.data(), streams.size(), W,
-                                   static_cast<int>(templ.features.size()));
+                                   static_cast<int>(templ.features.size()), min_raw_keep);
 }
 #endif
 
@@ -1083,6 +1295,7 @@ struct SearchScratch
     Mat coarse_similarities, local_similarities;
     std::vector<Match> candidates;
     std::vector<const unsigned char*> local_streams;
+    std::vector<uint64_t> grid_keys;
 };
 
 struct MatchWorkspace::Impl
@@ -1185,16 +1398,21 @@ std::vector<Match> Detector::match(Mat source, float threshold, MatchWorkspace &
         const auto gradient_start = stamp();
         quantizedOrientations(input, level.magnitude, level.angle, level.angle_ori,
                               modality->weak_threshold, &level.gradient);
-        level.quantized.create(input.size(), CV_8U);
-        level.quantized.setTo(0);
-        level.angle.copyTo(level.quantized, input_mask);
+        const Mat *quantized_for_spread = &level.angle;
+        if (!input_mask.empty())
+        {
+            level.quantized.create(input.size(), CV_8U);
+            level.quantized.setTo(0);
+            level.angle.copyTo(level.quantized, input_mask);
+            quantized_for_spread = &level.quantized;
+        }
         measured.gradient_ms += milliseconds(gradient_start);
 
         const auto spread_start = stamp();
         if (options.separable_spread)
-            detail::spreadSeparable(level.quantized, level.spread_quantized, level.spread_scratch, T);
+            detail::spreadSeparable(*quantized_for_spread, level.spread_quantized, level.spread_scratch, T);
         else
-            spread(level.quantized, level.spread_quantized, T);
+            spread(*quantized_for_spread, level.spread_quantized, T);
         measured.spread_ms += milliseconds(spread_start);
 
         state.lm_pyramid[l].resize(1);
@@ -1337,7 +1555,7 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
 #pragma omp declare reduction \
     (omp_insert: std::vector<Match>: omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()))
 
-#pragma omp parallel for reduction(omp_insert:matches)
+#pragma omp parallel for schedule(dynamic, 16) reduction(omp_insert:matches)
     for (size_t template_id = 0; template_id < template_pyramids.size(); ++template_id)
     {
         const TemplatePyramid &tp = template_pyramids[template_id];
@@ -1354,15 +1572,21 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
         std::vector<Match> &candidates = scratch.candidates;
         candidates.clear();
         {
-            // Compute similarity maps for each ColorGradient at lowest pyramid level
-            Mat &similarities = scratch.coarse_similarities;
             int lowest_start = static_cast<int>(tp.size() - 1);
             int lowest_T = T_at_level.back();
-            int num_features = 0;
-
+            const Template &templ = tp[lowest_start];
+#if defined(MIPP_SSE)
+            if (options.fused_local_search && options.direct_8bit_search && threshold >= 0.f && templ.features.size() < 8192)
             {
-                const Template &templ = tp[lowest_start];
-                num_features += static_cast<int>(templ.features.size());
+                searchCoarseSSE(lowest_lm[0], templ, sizes.back(), lowest_T, threshold,
+                                class_id, int(template_id), candidates, scratch.local_streams);
+            }
+            else
+#endif
+            {
+                // Compute similarity maps for each ColorGradient at lowest pyramid level
+                Mat &similarities = scratch.coarse_similarities;
+                int num_features = static_cast<int>(templ.features.size());
 
                 if (templ.features.size() < 64){
                     similarity_64(lowest_lm[0], templ, similarities, sizes.back(), lowest_T);
@@ -1372,20 +1596,20 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                 }else{
                     CV_Error(Error::StsBadArg, "feature size too large");
                 }
-            }
 
-            // Find initial matches
-            if (similarities.type() == CV_8UC1)
-                collectCandidates<uchar>(similarities, num_features, threshold, lowest_T,
-                                         class_id, int(template_id), candidates);
-            else
-                collectCandidates<ushort>(similarities, num_features, threshold, lowest_T,
-                                          class_id, int(template_id), candidates);
+                // Find initial matches
+                if (similarities.type() == CV_8UC1)
+                    collectCandidates<uchar>(similarities, num_features, threshold, lowest_T,
+                                             class_id, int(template_id), candidates);
+                else
+                    collectCandidates<ushort>(similarities, num_features, threshold, lowest_T,
+                                              class_id, int(template_id), candidates);
+            }
         }
 
 
         // Locally refine each match by marching up the pyramid
-        for (int l = pyramid_levels - 2; l >= 0; --l)
+        for (int l = pyramid_levels - 2; l >= 0 && !candidates.empty(); --l)
         {
             const std::vector<LinearMemories> &lms = lm_pyramid[l];
             int T = T_at_level[l];
@@ -1396,26 +1620,45 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
             int max_x = size.width - tp[start].width - border;
             int max_y = size.height - tp[start].height - border;
 
-            Mat &similarities2 = scratch.local_similarities;
+            // Project, clamp, and deduplicate identical (x/T, y/T) local search patches
+            // within this template; identical patches always yield identical refined matches.
+            std::vector<uint64_t> &grid_keys = scratch.grid_keys;
+            grid_keys.clear();
+            grid_keys.reserve(candidates.size());
             for (int m = 0; m < (int)candidates.size(); ++m)
             {
-                Match &match2 = candidates[m];
-                int x = match2.x * 2 + 1; /// @todo Support other pyramid distance
-                int y = match2.y * 2 + 1;
+                int x = candidates[m].x * 2 + 1;
+                int y = candidates[m].y * 2 + 1;
+                x = std::min(std::max(x, border), max_x);
+                y = std::min(std::max(y, border), max_y);
+                const uint32_t gx = static_cast<uint32_t>(x / T);
+                const uint32_t gy = static_cast<uint32_t>(y / T);
+                grid_keys.push_back((static_cast<uint64_t>(gy) << 32) | gx);
+            }
+            if (grid_keys.size() > 1)
+            {
+                std::sort(grid_keys.begin(), grid_keys.end());
+                grid_keys.erase(std::unique(grid_keys.begin(), grid_keys.end()), grid_keys.end());
+            }
 
-                // Require 8 (reduced) row/cols to the up/left
-                x = std::max(x, border);
-                y = std::max(y, border);
+            const unsigned min_raw_keep = (threshold > 0.f && !tp[start].features.empty())
+                ? detail::minRawAtLeast(static_cast<int>(tp[start].features.size()), threshold)
+                : 0u;
 
-                // Require 8 (reduced) row/cols to the down/left, plus the template size
-                x = std::min(x, max_x);
-                y = std::min(y, max_y);
+            candidates.clear();
+            Mat &similarities2 = scratch.local_similarities;
+            for (std::size_t m = 0; m < grid_keys.size(); ++m)
+            {
+                const int gx = static_cast<int>(static_cast<uint32_t>(grid_keys[m]));
+                const int gy = static_cast<int>(static_cast<uint32_t>(grid_keys[m] >> 32));
+                const int x = gx * T;
+                const int y = gy * T;
 
                 detail::LocalMaximum best;
 #if defined(MIPP_SSE)
                 if (options.fused_local_search && options.integer_local_max && size.width / T >= 16) {
                     best = similarityLocalMaximum(lms[0], tp[start], size, T, Point(x, y),
-                                                  scratch.local_streams);
+                                                  scratch.local_streams, min_raw_keep);
                 } else
 #endif
                 {
@@ -1438,16 +1681,13 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                         : (similarities2.type() == CV_8UC1 ? floatLocalMaximum<uchar>(similarities2, numFeatures)
                                                           : floatLocalMaximum<ushort>(similarities2, numFeatures));
                 }
-                // Update current match
-                match2.similarity = best.score;
-                match2.x = (x / T - 8 + best.col) * T + offset;
-                match2.y = (y / T - 8 + best.row) * T + offset;
+                if (best.score >= threshold)
+                {
+                    candidates.emplace_back((gx - 8 + best.col) * T + offset,
+                                            (gy - 8 + best.row) * T + offset,
+                                            best.score, class_id, int(template_id));
+                }
             }
-
-            // Filter out any matches that drop below the similarity threshold
-            std::vector<Match>::iterator new_end = std::remove_if(candidates.begin(), candidates.end(),
-                                                                  MatchPredicate(threshold));
-            candidates.erase(new_end, candidates.end());
         }
 
         matches.insert(matches.end(), candidates.begin(), candidates.end());

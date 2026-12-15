@@ -21,10 +21,10 @@ struct Feature
     void read(const cv::FileNode &fn);
     void write(cv::FileStorage &fs) const;
 
-    Feature() : x(0), y(0), label(0) {}
+    Feature() : x(0), y(0), label(0), theta(0.0f) {}
     Feature(int x, int y, int label);
 };
-inline Feature::Feature(int _x, int _y, int _label) : x(_x), y(_y), label(_label) {}
+inline Feature::Feature(int _x, int _y, int _label) : x(_x), y(_y), label(_label), theta(0.0f) {}
 
 struct Template
 {
