@@ -1242,13 +1242,43 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
 *                                                             High-level Detector API                                                                    *
 \****************************************************************************************/
 
+struct CompiledLayer
+{
+    std::size_t begin = 0;
+    std::size_t count = 0;
+    int min_fx = 0;
+    int min_fy = 0;
+    int max_fx = -1;
+    int max_fy = -1;
+    bool all_non_negative = false;
+};
+
+struct CompiledClassCache
+{
+    const Detector *detector = nullptr;
+    std::string class_id;
+    const void *templates_vec = nullptr;
+    const void *templates_data = nullptr;
+    std::size_t templates_size = 0;
+    int levels = 0;
+    std::vector<Size> sizes;
+    std::vector<int> T_at_level;
+    std::vector<std::size_t> lm_steps;
+    std::vector<CompiledLayer> layers; // [template_id * levels + level]
+    // Packed uint32_t: top 3 bits = label [0..7], low 29 bits = byte offset in linear_memories[label].data
+    std::vector<uint32_t> packed_features;
+    bool valid = false;
+};
+
 #if defined(SBM_HAS_X86_SSE)
 static void searchCoarseSSE(
     const std::vector<Mat>& linear_memories, const Template& templ,
     Size size, int T, float threshold,
     const std::string& class_id, int template_id,
     std::vector<Match>& candidates,
-    std::vector<const unsigned char*>& streams)
+    std::vector<const unsigned char*>& streams,
+    const CompiledLayer* compiled = nullptr,
+    const uint32_t* packed_base = nullptr)
 {
     const int total_features = static_cast<int>(templ.features.size());
     CV_Assert(total_features < 8192);
@@ -1265,11 +1295,23 @@ static void searchCoarseSSE(
     if (template_positions <= 0) return;
 
     streams.clear();
-    streams.reserve(templ.features.size());
-    for (const auto& f : templ.features) {
-        if (f.x < 0 || f.x >= size.width || f.y < 0 || f.y >= size.height)
-            continue;
-        streams.push_back(accessLinearMemory(linear_memories, f, T, W));
+    if (compiled != nullptr && packed_base != nullptr) {
+        const unsigned char* lm_base[8];
+        for (int ori = 0; ori < 8; ++ori) lm_base[ori] = linear_memories[ori].data;
+        const uint32_t* p = packed_base + compiled->begin;
+        const std::size_t n = compiled->count;
+        streams.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const uint32_t v = p[i];
+            streams[i] = lm_base[v >> 29] + (v & 0x1FFFFFFFu);
+        }
+    } else {
+        streams.reserve(templ.features.size());
+        for (const auto& f : templ.features) {
+            if (f.x < 0 || f.x >= size.width || f.y < 0 || f.y >= size.height)
+                continue;
+            streams.push_back(accessLinearMemory(linear_memories, f, T, W));
+        }
     }
     const std::size_t valid_count = streams.size();
     if (valid_count == 0 || valid_count * 4 < min_raw) return;
@@ -1433,7 +1475,9 @@ static void searchCoarseSSE(
 static detail::LocalMaximum similarityLocalMaximum(
     const std::vector<Mat>& linear_memories, const Template& templ,
     Size size, int T, Point center, std::vector<const unsigned char*>& streams,
-    unsigned min_raw_keep = 0)
+    unsigned min_raw_keep = 0,
+    const CompiledLayer* compiled = nullptr,
+    const uint32_t* packed_base = nullptr)
 {
     const int W = size.width / T;
     const int gx = center.x / T - 8;
@@ -1441,9 +1485,22 @@ static detail::LocalMaximum similarityLocalMaximum(
     const int offset_x = gx * T;
     const int offset_y = gy * T;
     streams.clear();
-    streams.reserve(templ.features.size());
     const int base_lm_offset = gy * W + gx;
-    if (T == 4 || T == 8) {
+    if (compiled != nullptr && packed_base != nullptr && compiled->all_non_negative &&
+        compiled->count == templ.features.size() &&
+        offset_x + compiled->min_fx >= 0 && offset_y + compiled->min_fy >= 0 &&
+        offset_x + compiled->max_fx < size.width && offset_y + compiled->max_fy < size.height) {
+        const unsigned char* lm_base[8];
+        for (int ori = 0; ori < 8; ++ori) lm_base[ori] = linear_memories[ori].data + base_lm_offset;
+        const uint32_t* p = packed_base + compiled->begin;
+        const std::size_t n = compiled->count;
+        streams.resize(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const uint32_t v = p[i];
+            streams[i] = lm_base[v >> 29] + (v & 0x1FFFFFFFu);
+        }
+    } else if (T == 4 || T == 8) {
+        streams.reserve(templ.features.size());
         const int mask = T - 1;
         const int shift = (T == 4) ? 2 : 3;
         const int min_fx = -offset_x;
@@ -1458,8 +1515,8 @@ static detail::LocalMaximum similarityLocalMaximum(
             const int lm_index = (fy >> shift) * W + (fx >> shift);
             streams.push_back(linear_memories[f.label].ptr(grid_index) + lm_index);
         }
-        (void)base_lm_offset;
     } else {
+        streams.reserve(templ.features.size());
         for (const auto& original : templ.features) {
             Feature f = original;
             f.x += offset_x;
@@ -1496,6 +1553,7 @@ struct MatchWorkspace::Impl
     std::vector<std::vector<std::vector<Mat>>> lm_pyramid;
     std::vector<Size> sizes;
     std::vector<SearchScratch> search_workers;
+    CompiledClassCache compiled_cache;
 };
 
 MatchWorkspace::MatchWorkspace() : impl_(new Impl) {}
@@ -1737,6 +1795,112 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                           const std::vector<TemplatePyramid> &template_pyramids,
                           MatchWorkspace::Impl &workspace, const MatchOptions &options) const
 {
+#if defined(SBM_HAS_X86_SSE)
+    const CompiledClassCache *compiled_cache = nullptr;
+    if (options.reuse_search_buffers && options.fused_local_search && !template_pyramids.empty())
+    {
+        CompiledClassCache &cache = workspace.compiled_cache;
+        bool steps_ok = (static_cast<int>(lm_pyramid.size()) == pyramid_levels);
+        std::vector<std::size_t> cur_steps(pyramid_levels, 0);
+        for (int l = 0; l < pyramid_levels && steps_ok; ++l)
+        {
+            if (lm_pyramid[l].empty() || lm_pyramid[l][0].size() != 8) { steps_ok = false; break; }
+            const std::size_t step0 = lm_pyramid[l][0][0].step1();
+            for (int ori = 1; ori < 8; ++ori)
+            {
+                if (lm_pyramid[l][0][ori].step1() != step0) { steps_ok = false; break; }
+            }
+            const std::size_t total_bytes = step0 * static_cast<std::size_t>(T_at_level[l]) * static_cast<std::size_t>(T_at_level[l]);
+            if (total_bytes >= (std::size_t(1) << 29)) { steps_ok = false; break; }
+            cur_steps[l] = step0;
+        }
+        if (steps_ok)
+        {
+            const bool hit = cache.valid &&
+                cache.detector == this &&
+                cache.class_id == class_id &&
+                cache.templates_vec == static_cast<const void*>(&template_pyramids) &&
+                cache.templates_data == static_cast<const void*>(template_pyramids.data()) &&
+                cache.templates_size == template_pyramids.size() &&
+                cache.levels == pyramid_levels &&
+                cache.sizes == sizes &&
+                cache.T_at_level == T_at_level &&
+                cache.lm_steps == cur_steps;
+            if (!hit)
+            {
+                cache.valid = false;
+                cache.detector = this;
+                cache.class_id = class_id;
+                cache.templates_vec = static_cast<const void*>(&template_pyramids);
+                cache.templates_data = static_cast<const void*>(template_pyramids.data());
+                cache.templates_size = template_pyramids.size();
+                cache.levels = pyramid_levels;
+                cache.sizes = sizes;
+                cache.T_at_level = T_at_level;
+                cache.lm_steps = cur_steps;
+
+                const std::size_t n_templates = template_pyramids.size();
+                cache.layers.assign(n_templates * static_cast<std::size_t>(pyramid_levels), CompiledLayer());
+                std::size_t total_feats = 0;
+                for (std::size_t tid = 0; tid < n_templates; ++tid)
+                    for (int l = 0; l < pyramid_levels && l < static_cast<int>(template_pyramids[tid].size()); ++l)
+                        total_feats += template_pyramids[tid][l].features.size();
+                cache.packed_features.clear();
+                cache.packed_features.reserve(total_feats);
+
+                for (std::size_t tid = 0; tid < n_templates; ++tid)
+                {
+                    const TemplatePyramid &tp = template_pyramids[tid];
+                    for (int l = 0; l < pyramid_levels && l < static_cast<int>(tp.size()); ++l)
+                    {
+                        const Template &templ = tp[l];
+                        CompiledLayer &cl = cache.layers[tid * static_cast<std::size_t>(pyramid_levels) + static_cast<std::size_t>(l)];
+                        cl.begin = cache.packed_features.size();
+                        cl.all_non_negative = true;
+                        int min_x = std::numeric_limits<int>::max();
+                        int min_y = std::numeric_limits<int>::max();
+                        int max_x = std::numeric_limits<int>::min();
+                        int max_y = std::numeric_limits<int>::min();
+                        const int T = T_at_level[l];
+                        const int W = sizes[l].width / T;
+                        const std::size_t lm_step = cur_steps[l];
+                        for (const auto &f : templ.features)
+                        {
+                            if (f.x < 0 || f.y < 0)
+                            {
+                                cl.all_non_negative = false;
+                                continue;
+                            }
+                            if (f.x >= sizes[l].width || f.y >= sizes[l].height)
+                                continue;
+                            if (f.x < min_x) min_x = f.x;
+                            if (f.y < min_y) min_y = f.y;
+                            if (f.x > max_x) max_x = f.x;
+                            if (f.y > max_y) max_y = f.y;
+                            const int grid_index = (f.y % T) * T + (f.x % T);
+                            const std::size_t byte_off = static_cast<std::size_t>(grid_index) * lm_step +
+                                                         static_cast<std::size_t>((f.y / T) * W + (f.x / T));
+                            const uint32_t packed = (static_cast<uint32_t>(f.label & 7) << 29) |
+                                                    static_cast<uint32_t>(byte_off);
+                            cache.packed_features.push_back(packed);
+                        }
+                        cl.count = cache.packed_features.size() - cl.begin;
+                        if (cl.count > 0)
+                        {
+                            cl.min_fx = min_x;
+                            cl.min_fy = min_y;
+                            cl.max_fx = max_x;
+                            cl.max_fy = max_y;
+                        }
+                    }
+                }
+                cache.valid = true;
+            }
+            compiled_cache = &cache;
+        }
+    }
+#endif
+
 #pragma omp declare reduction \
     (omp_insert: std::vector<Match>: omp_out.insert(omp_out.end(), omp_in.begin(), omp_in.end()))
 
@@ -1763,8 +1927,12 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
 #if defined(SBM_HAS_X86_SSE)
             if (options.fused_local_search && options.direct_8bit_search && threshold >= 0.f && templ.features.size() < 8192)
             {
+                const CompiledLayer *cl = (compiled_cache != nullptr && lowest_start < pyramid_levels)
+                    ? &compiled_cache->layers[template_id * static_cast<std::size_t>(pyramid_levels) + static_cast<std::size_t>(lowest_start)]
+                    : nullptr;
+                const uint32_t *pbase = compiled_cache != nullptr ? compiled_cache->packed_features.data() : nullptr;
                 searchCoarseSSE(lowest_lm[0], templ, sizes.back(), lowest_T, threshold,
-                                class_id, int(template_id), candidates, scratch.local_streams);
+                                class_id, int(template_id), candidates, scratch.local_streams, cl, pbase);
             }
             else
 #endif
@@ -1842,8 +2010,12 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                 detail::LocalMaximum best;
 #if defined(SBM_HAS_X86_SSE)
                 if (options.fused_local_search && options.integer_local_max && size.width / T >= 16) {
+                    const CompiledLayer *cl = compiled_cache != nullptr
+                        ? &compiled_cache->layers[template_id * static_cast<std::size_t>(pyramid_levels) + static_cast<std::size_t>(start)]
+                        : nullptr;
+                    const uint32_t *pbase = compiled_cache != nullptr ? compiled_cache->packed_features.data() : nullptr;
                     best = similarityLocalMaximum(lms[0], tp[start], size, T, Point(x, y),
-                                                  scratch.local_streams, min_raw_keep);
+                                                  scratch.local_streams, min_raw_keep, cl, pbase);
                 } else
 #endif
                 {
