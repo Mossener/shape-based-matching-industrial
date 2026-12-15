@@ -38,6 +38,80 @@ public:
         for (auto& memory : memories)
             memory.create(int(memoryRows), int(memoryCols), CV_8UC1);
 
+#if !defined(MIPP_NO_INTRINSICS) && defined(MIPP_AVX2)
+        if ((T == 4 || T == 8) && (spread.cols % 32 == 0)) {
+            const __m256i mask0f = _mm256_set1_epi8(0x0f);
+            const __m256i shuf4 = _mm256_setr_epi8(
+                0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15,
+                0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15);
+            const __m256i shuf8 = _mm256_setr_epi8(
+                0, 8,  1, 9,  2, 10,  3, 11,  4, 12,  5, 13,  6, 14,  7, 15,
+                0, 8,  1, 9,  2, 10,  3, 11,  4, 12,  5, 13,  6, 14,  7, 15);
+            #pragma omp parallel for schedule(static) if(spread.total() >= 65536)
+            for (int ori = 0; ori < 8; ++ori) {
+                const __m128i lo128 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(lut256_.data() + 32 * ori));
+                const __m128i hi128 = _mm_loadu_si128(
+                    reinterpret_cast<const __m128i*>(lut256_.data() + 32 * ori + 16));
+                const __m256i lut_lo = _mm256_broadcastsi128_si256(lo128);
+                const __m256i lut_hi = _mm256_broadcastsi128_si256(hi128);
+                cv::Mat& mem = memories[ori];
+                if (T == 4) {
+                    for (int sy = 0; sy < 4; ++sy) {
+                        unsigned char* out0 = mem.ptr<unsigned char>(sy * 4 + 0);
+                        unsigned char* out1 = mem.ptr<unsigned char>(sy * 4 + 1);
+                        unsigned char* out2 = mem.ptr<unsigned char>(sy * 4 + 2);
+                        unsigned char* out3 = mem.ptr<unsigned char>(sy * 4 + 3);
+                        for (int y = sy; y < spread.rows; y += 4) {
+                            const unsigned char* src = spread.ptr<unsigned char>(y);
+                            for (int x = 0; x < spread.cols; x += 32) {
+                                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + x));
+                                const __m256i lo = _mm256_and_si256(v, mask0f);
+                                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
+                                const __m256i r = _mm256_max_epu8(_mm256_shuffle_epi8(lut_lo, lo),
+                                                                  _mm256_shuffle_epi8(lut_hi, hi));
+                                const __m256i d = _mm256_shuffle_epi8(r, shuf4);
+                                // Permute 32-bit lanes across 128-bit halves so each phase has 8 contiguous bytes
+                                // d has [p0_lo, p1_lo, p2_lo, p3_lo | p0_hi, p1_hi, p2_hi, p3_hi]
+                                const __m256i p = _mm256_permutevar8x32_epi32(d, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+                                alignas(32) std::uint64_t q[4];
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(q), p);
+                                std::memcpy(out0, &q[0], 8); out0 += 8;
+                                std::memcpy(out1, &q[1], 8); out1 += 8;
+                                std::memcpy(out2, &q[2], 8); out2 += 8;
+                                std::memcpy(out3, &q[3], 8); out3 += 8;
+                            }
+                        }
+                    }
+                } else { // T == 8
+                    for (int sy = 0; sy < 8; ++sy) {
+                        unsigned char* out[8];
+                        for (int sx = 0; sx < 8; ++sx)
+                            out[sx] = mem.ptr<unsigned char>(sy * 8 + sx);
+                        for (int y = sy; y < spread.rows; y += 8) {
+                            const unsigned char* src = spread.ptr<unsigned char>(y);
+                            for (int x = 0; x < spread.cols; x += 32) {
+                                const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + x));
+                                const __m256i lo = _mm256_and_si256(v, mask0f);
+                                const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask0f);
+                                const __m256i r = _mm256_max_epu8(_mm256_shuffle_epi8(lut_lo, lo),
+                                                                  _mm256_shuffle_epi8(lut_hi, hi));
+                                const __m256i d = _mm256_shuffle_epi8(r, shuf8);
+                                alignas(32) unsigned short lanes[16];
+                                _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), d);
+                                for (int sx = 0; sx < 8; ++sx) {
+                                    std::memcpy(out[sx], &lanes[sx], 2);
+                                    std::memcpy(out[sx] + 2, &lanes[sx + 8], 2);
+                                    out[sx] += 4;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+#endif
 #if !defined(MIPP_NO_INTRINSICS) && (defined(MIPP_SSE) || defined(MIPP_AVX) || defined(MIPP_AVX512)) && (defined(__SSSE3__) || defined(__AVX2__))
         if ((T == 4 || T == 8) && (spread.cols % 16 == 0)) {
             const __m128i mask0f = _mm_set1_epi8(0x0f);

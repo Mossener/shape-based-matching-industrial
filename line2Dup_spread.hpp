@@ -48,20 +48,60 @@ inline void spreadSeparable(const cv::Mat& src, cv::Mat& dst,
     CV_Assert(!spreadStorageOverlaps(src, scratch));
     CV_Assert(!spreadStorageOverlaps(dst, scratch));
 
-    // The offset-zero term initializes every pixel, including the right edge.
-    src.copyTo(scratch);
-    const int horizontal = std::min(T, src.cols);
-    for (int dx = 1; dx < horizontal; ++dx)
-        for (int y = 0; y < src.rows; ++y)
-            spreadOrRow(src.ptr<unsigned char>(y) + dx,
-                        scratch.ptr<unsigned char>(y), src.cols - dx);
+    const int rows = src.rows;
+    const int cols = src.cols;
+    const int horizontal = std::min(T, cols);
+    const int vertical = std::min(T, rows);
+    const int lanes = mipp::N<std::uint8_t>();
 
-    scratch.copyTo(dst);
-    const int vertical = std::min(T, src.rows);
-    for (int dy = 1; dy < vertical; ++dy)
-        for (int y = 0; y < src.rows - dy; ++y)
-            spreadOrRow(scratch.ptr<unsigned char>(y + dy),
-                        dst.ptr<unsigned char>(y), src.cols);
+    // Horizontal pass: fuse all dx in [0, horizontal) per row while row stays in L1 cache.
+    #pragma omp parallel for schedule(static) if(rows >= 256)
+    for (int y = 0; y < rows; ++y) {
+        const unsigned char* srow = src.ptr<unsigned char>(y);
+        unsigned char* drow = scratch.ptr<unsigned char>(y);
+        int x = 0;
+        const int vec_end = cols - (horizontal - 1) - lanes;
+        for (; x <= vec_end; x += lanes) {
+            mipp::Reg<std::uint8_t> acc;
+            acc.loadu(srow + x);
+            for (int dx = 1; dx < horizontal; ++dx) {
+                mipp::Reg<std::uint8_t> v;
+                v.loadu(srow + x + dx);
+                acc = acc.orb(v);
+            }
+            acc.storeu(drow + x);
+        }
+        for (; x < cols; ++x) {
+            unsigned char acc = srow[x];
+            const int lim = std::min(horizontal, cols - x);
+            for (int dx = 1; dx < lim; ++dx) acc |= srow[x + dx];
+            drow[x] = acc;
+        }
+    }
+
+    // Vertical pass: fuse all dy in [0, vertical) per output row.
+    #pragma omp parallel for schedule(static) if(rows >= 256)
+    for (int y = 0; y < rows; ++y) {
+        const int lim = std::min(vertical, rows - y);
+        const unsigned char* s0 = scratch.ptr<unsigned char>(y);
+        unsigned char* drow = dst.ptr<unsigned char>(y);
+        int x = 0;
+        for (; x <= cols - lanes; x += lanes) {
+            mipp::Reg<std::uint8_t> acc;
+            acc.loadu(s0 + x);
+            for (int dy = 1; dy < lim; ++dy) {
+                mipp::Reg<std::uint8_t> v;
+                v.loadu(scratch.ptr<unsigned char>(y + dy) + x);
+                acc = acc.orb(v);
+            }
+            acc.storeu(drow + x);
+        }
+        for (; x < cols; ++x) {
+            unsigned char acc = s0[x];
+            for (int dy = 1; dy < lim; ++dy) acc |= scratch.ptr<unsigned char>(y + dy)[x];
+            drow[x] = acc;
+        }
+    }
 }
 
 } // namespace detail

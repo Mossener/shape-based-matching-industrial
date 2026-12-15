@@ -350,8 +350,243 @@ struct GradientScratch
 {
     Mat smoothed, sobel_dx, sobel_dy, sobel_ag, sobel_3dx, sobel_3dy;
     Mat magnitude_dx, magnitude_dy;
-    Mat quantized_unfiltered, response_low, response_high;
+    Mat quantized_unfiltered, mag_pass, response_low, response_high;
 };
+
+// L2-cache-tiled single-channel orientation quantization for Detector::match().
+// Eliminates full-image CV_32F dx/dy/magnitude/angle_ori DRAM traffic (saving ~80 MB on 5MP)
+// while remaining 100% bit-exact to quantizedOrientations + hysteresisGradient.
+static void quantizedOrientationsGrayMatch(const Mat &src, Mat &quantized_angle,
+                                           float weak_threshold, GradientScratch &buffers)
+{
+    Mat &smoothed = buffers.smoothed;
+    static const int KERNEL_SIZE = 7;
+    const int rows = src.rows;
+    const int cols = src.cols;
+
+#ifdef _OPENMP
+    if (rows >= 256 && omp_get_max_threads() > 1)
+    {
+        smoothed.create(src.size(), src.type());
+        const int radius = KERNEL_SIZE / 2;
+        const int nt = std::min(omp_get_max_threads(), rows / 64);
+        #pragma omp parallel num_threads(nt)
+        {
+            const int tid = omp_get_thread_num();
+            const int r0 = (rows * tid) / nt;
+            const int r1 = (rows * (tid + 1)) / nt;
+            const int top = std::max(0, r0 - radius);
+            const int bot = std::min(rows, r1 + radius);
+            Mat strip_out;
+            GaussianBlur(src.rowRange(top, bot), strip_out, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+            strip_out.rowRange(r0 - top, r1 - top).copyTo(smoothed.rowRange(r0, r1));
+        }
+    }
+    else
+#endif
+    {
+        GaussianBlur(src, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+    }
+
+    buffers.quantized_unfiltered.create(src.size(), CV_8U);
+    buffers.mag_pass.create(src.size(), CV_8U);
+    Mat &qu = buffers.quantized_unfiltered;
+    Mat &mag_pass = buffers.mag_pass;
+    const float thresh_sq = weak_threshold * weak_threshold;
+
+    static const int STRIP_H = 64;
+    const int num_strips = (rows + STRIP_H - 1) / STRIP_H;
+
+    #pragma omp parallel if(rows >= 256)
+    {
+        Mat strip_dx, strip_dy, strip_ag;
+        #pragma omp for schedule(static)
+        for (int s = 0; s < num_strips; ++s)
+        {
+            const int r0 = s * STRIP_H;
+            const int r1 = std::min(rows, r0 + STRIP_H);
+            const int sh = r1 - r0;
+            strip_dx.create(sh, cols, CV_32F);
+            strip_dy.create(sh, cols, CV_32F);
+            strip_ag.create(sh, cols, CV_32F);
+
+            for (int lr = 0; lr < sh; ++lr)
+            {
+                const int r = r0 + lr;
+                const uchar *p0 = smoothed.ptr<uchar>(r > 0 ? r - 1 : 0);
+                const uchar *p1 = smoothed.ptr<uchar>(r);
+                const uchar *p2 = smoothed.ptr<uchar>(r + 1 < rows ? r + 1 : rows - 1);
+                float *dx_r = strip_dx.ptr<float>(lr);
+                float *dy_r = strip_dy.ptr<float>(lr);
+                uchar *mp_r = mag_pass.ptr<uchar>(r);
+
+                if (cols > 0)
+                {
+                    const int c1 = cols > 1 ? 1 : 0;
+                    const float gx = static_cast<float>((p0[c1] - p0[0]) + 2 * (p1[c1] - p1[0]) + (p2[c1] - p2[0]));
+                    const float gy = static_cast<float>((p2[0] - p0[0]) + 2 * (p2[0] - p0[0]) + (p2[c1] - p0[c1]));
+                    dx_r[0] = gx;
+                    dy_r[0] = gy;
+                    mp_r[0] = (gx * gx + gy * gy > thresh_sq) ? 255 : 0;
+                }
+
+                int c = 1;
+#if defined(SBM_HAS_X86_SSE)
+                const __m128i zero = _mm_setzero_si128();
+                const __m128 thresh_v = _mm_set1_ps(thresh_sq);
+                for (; c <= cols - 1 - 8; c += 8)
+                {
+                    const __m128i a0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0 + c - 1)), zero);
+                    const __m128i a1 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0 + c)), zero);
+                    const __m128i a2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0 + c + 1)), zero);
+                    const __m128i b0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1 + c - 1)), zero);
+                    const __m128i b2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1 + c + 1)), zero);
+                    const __m128i c0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2 + c - 1)), zero);
+                    const __m128i c1 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2 + c)), zero);
+                    const __m128i c2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2 + c + 1)), zero);
+
+                    const __m128i gx16 = _mm_add_epi16(
+                        _mm_add_epi16(_mm_sub_epi16(a2, a0), _mm_sub_epi16(c2, c0)),
+                        _mm_slli_epi16(_mm_sub_epi16(b2, b0), 1));
+                    const __m128i gy16 = _mm_add_epi16(
+                        _mm_add_epi16(_mm_sub_epi16(c0, a0), _mm_sub_epi16(c2, a2)),
+                        _mm_slli_epi16(_mm_sub_epi16(c1, a1), 1));
+
+                    const __m128i gx_s = _mm_cmpgt_epi16(zero, gx16);
+                    const __m128i gy_s = _mm_cmpgt_epi16(zero, gy16);
+                    const __m128 gx_lo = _mm_cvtepi32_ps(_mm_unpacklo_epi16(gx16, gx_s));
+                    const __m128 gx_hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(gx16, gx_s));
+                    const __m128 gy_lo = _mm_cvtepi32_ps(_mm_unpacklo_epi16(gy16, gy_s));
+                    const __m128 gy_hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(gy16, gy_s));
+
+                    _mm_storeu_ps(dx_r + c, gx_lo);
+                    _mm_storeu_ps(dx_r + c + 4, gx_hi);
+                    _mm_storeu_ps(dy_r + c, gy_lo);
+                    _mm_storeu_ps(dy_r + c + 4, gy_hi);
+
+                    const __m128i cmp_lo = _mm_castps_si128(_mm_cmpgt_ps(_mm_add_ps(_mm_mul_ps(gx_lo, gx_lo), _mm_mul_ps(gy_lo, gy_lo)), thresh_v));
+                    const __m128i cmp_hi = _mm_castps_si128(_mm_cmpgt_ps(_mm_add_ps(_mm_mul_ps(gx_hi, gx_hi), _mm_mul_ps(gy_hi, gy_hi)), thresh_v));
+                    const __m128i cmp16 = _mm_packs_epi32(cmp_lo, cmp_hi);
+                    const __m128i cmp8 = _mm_packs_epi16(cmp16, zero);
+                    _mm_storel_epi64(reinterpret_cast<__m128i*>(mp_r + c), cmp8);
+                }
+#endif
+                for (; c < cols - 1; ++c)
+                {
+                    const float gx = static_cast<float>((p0[c + 1] - p0[c - 1]) + 2 * (p1[c + 1] - p1[c - 1]) + (p2[c + 1] - p2[c - 1]));
+                    const float gy = static_cast<float>((p2[c - 1] - p0[c - 1]) + 2 * (p2[c] - p0[c]) + (p2[c + 1] - p0[c + 1]));
+                    dx_r[c] = gx;
+                    dy_r[c] = gy;
+                    mp_r[c] = (gx * gx + gy * gy > thresh_sq) ? 255 : 0;
+                }
+
+                if (cols > 1)
+                {
+                    const int cm1 = cols - 2;
+                    const int cl = cols - 1;
+                    const float gx = static_cast<float>((p0[cl] - p0[cm1]) + 2 * (p1[cl] - p1[cm1]) + (p2[cl] - p2[cm1]));
+                    const float gy = static_cast<float>((p2[cm1] - p0[cm1]) + 2 * (p2[cl] - p0[cl]) + (p2[cl] - p0[cl]));
+                    dx_r[cl] = gx;
+                    dy_r[cl] = gy;
+                    mp_r[cl] = (gx * gx + gy * gy > thresh_sq) ? 255 : 0;
+                }
+            }
+
+            phase(strip_dx, strip_dy, strip_ag, true);
+            Mat qu_strip = qu.rowRange(r0, r1);
+            strip_ag.convertTo(qu_strip, CV_8U, 16.0 / 360.0);
+
+            for (int lr = 0; lr < sh; ++lr)
+            {
+                const int r = r0 + lr;
+                uchar *qr = qu.ptr<uchar>(r);
+                if (r == 0 || r == rows - 1)
+                {
+                    memset(qr, 0, cols);
+                    continue;
+                }
+                qr[0] = 0;
+                qr[cols - 1] = 0;
+                int c = 1;
+#if defined(SBM_HAS_X86_SSE)
+                const __m128i mask7 = _mm_set1_epi8(7);
+                for (; c <= cols - 1 - 16; c += 16)
+                {
+                    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qr + c));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(qr + c), _mm_and_si128(v, mask7));
+                }
+#endif
+                for (; c < cols - 1; ++c) qr[c] &= 7;
+            }
+        }
+    }
+
+    quantized_angle.create(src.size(), CV_8U);
+    memset(quantized_angle.ptr(0), 0, cols);
+    memset(quantized_angle.ptr(rows - 1), 0, cols);
+
+    static const uint64_t VOTE_BIT[8] = {
+        1ULL << 0,  1ULL << 8,  1ULL << 16, 1ULL << 24,
+        1ULL << 32, 1ULL << 40, 1ULL << 48, 1ULL << 56
+    };
+    const size_t qstep = qu.step1();
+
+    #pragma omp parallel for schedule(static) if(rows >= 256)
+    for (int r = 1; r < rows - 1; ++r)
+    {
+        const uchar *mp_r = mag_pass.ptr<uchar>(r);
+        uchar *dst_r = quantized_angle.ptr<uchar>(r);
+        const uchar *q_prev = qu.ptr<uchar>(r - 1);
+        const uchar *q_curr = q_prev + qstep;
+        const uchar *q_next = q_curr + qstep;
+        dst_r[0] = 0;
+        dst_r[cols - 1] = 0;
+
+        int c = 1;
+#if defined(SBM_HAS_X86_SSE)
+        const __m128i zero128 = _mm_setzero_si128();
+        for (; c <= cols - 1 - 16; c += 16)
+        {
+            const int mask = _mm_movemask_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(mp_r + c)));
+            if (mask == 0)
+            {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r + c), zero128);
+                continue;
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_r + c), zero128);
+            unsigned m = static_cast<unsigned>(mask);
+            while (m != 0)
+            {
+                const int k = ctz64(m);
+                m &= (m - 1);
+                const int cc = c + k;
+                const uint64_t h =
+                    VOTE_BIT[q_prev[cc - 1]] + VOTE_BIT[q_prev[cc]] + VOTE_BIT[q_prev[cc + 1]] +
+                    VOTE_BIT[q_curr[cc - 1]] + VOTE_BIT[q_curr[cc]] + VOTE_BIT[q_curr[cc + 1]] +
+                    VOTE_BIT[q_next[cc - 1]] + VOTE_BIT[q_next[cc]] + VOTE_BIT[q_next[cc + 1]];
+                const uint64_t ge5 = (h + 0x0303030303030303ULL) & 0x0808080808080808ULL;
+                if (ge5) dst_r[cc] = static_cast<uchar>(1u << (ctz64(ge5) >> 3));
+            }
+        }
+#endif
+        for (; c < cols - 1; ++c)
+        {
+            if (mp_r[c])
+            {
+                const uint64_t h =
+                    VOTE_BIT[q_prev[c - 1]] + VOTE_BIT[q_prev[c]] + VOTE_BIT[q_prev[c + 1]] +
+                    VOTE_BIT[q_curr[c - 1]] + VOTE_BIT[q_curr[c]] + VOTE_BIT[q_curr[c + 1]] +
+                    VOTE_BIT[q_next[c - 1]] + VOTE_BIT[q_next[c]] + VOTE_BIT[q_next[c + 1]];
+                const uint64_t ge5 = (h + 0x0303030303030303ULL) & 0x0808080808080808ULL;
+                dst_r[c] = ge5 ? static_cast<uchar>(1u << (ctz64(ge5) >> 3)) : 0;
+            }
+            else
+            {
+                dst_r[c] = 0;
+            }
+        }
+    }
+}
 
 static void quantizedOrientations(const Mat &src, Mat &magnitude,
                                   Mat &angle, Mat& angle_ori, float threshold,
@@ -1639,8 +1874,11 @@ std::vector<Match> Detector::match(Mat source, float threshold, MatchWorkspace &
         CV_Assert(T > 0 && input.cols % T == 0 && input.rows % T == 0);
 
         const auto gradient_start = stamp();
-        quantizedOrientations(input, level.magnitude, level.angle, level.angle_ori,
-                              modality->weak_threshold, &level.gradient);
+        if (input.channels() == 1)
+            quantizedOrientationsGrayMatch(input, level.angle, modality->weak_threshold, level.gradient);
+        else
+            quantizedOrientations(input, level.magnitude, level.angle, level.angle_ori,
+                                  modality->weak_threshold, &level.gradient);
         const Mat *quantized_for_spread = &level.angle;
         if (!input_mask.empty())
         {
