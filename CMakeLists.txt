@@ -61,12 +61,14 @@ if(SBM_BUILD_EXAMPLE)
     target_link_libraries(match_example PRIVATE shape_based_matching::shape_based_matching)
     add_executable(showcase_example examples/showcase.cpp)
     target_link_libraries(showcase_example PRIVATE shape_based_matching::shape_based_matching)
+    add_executable(evaluate_example examples/evaluate.cpp)
+    target_link_libraries(evaluate_example PRIVATE shape_based_matching::shape_based_matching)
 endif()
 
 install(TARGETS shape_based_matching EXPORT shape_based_matchingTargets
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
 install(FILES line2Dup.h line2Dup_local.hpp line2Dup_matches.hpp
-    line2Dup_response.hpp line2Dup_search.hpp line2Dup_spread.hpp
+    line2Dup_postprocess.hpp line2Dup_response.hpp line2Dup_search.hpp line2Dup_spread.hpp
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/shape_based_matching)
 install(DIRECTORY MIPP/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/shape_based_matching/MIPP
     FILES_MATCHING PATTERN "*.h" PATTERN "*.hxx")
