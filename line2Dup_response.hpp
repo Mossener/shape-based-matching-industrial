@@ -38,7 +38,7 @@ public:
         for (auto& memory : memories)
             memory.create(int(memoryRows), int(memoryCols), CV_8UC1);
 
-#if defined(MIPP_SSE) && defined(__SSSE3__)
+#if !defined(MIPP_NO_INTRINSICS) && (defined(MIPP_SSE) || defined(MIPP_AVX) || defined(MIPP_AVX512)) && (defined(__SSSE3__) || defined(__AVX2__))
         if ((T == 4 || T == 8) && (spread.cols % 16 == 0)) {
             const __m128i mask0f = _mm_set1_epi8(0x0f);
             const __m128i shuf4 = _mm_setr_epi8(

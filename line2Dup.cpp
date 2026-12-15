@@ -250,13 +250,14 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
     quantized_unfiltered(0, cols - 1) = 0;
     quantized_unfiltered(rows - 1, 0) = 0;
     quantized_unfiltered(rows - 1, cols - 1) = 0;
+    #pragma omp parallel for schedule(static) if(rows >= 256)
     for (int r = 1; r < rows - 1; ++r)
     {
         uchar *quant_r = quantized_unfiltered.ptr<uchar>(r);
         quant_r[0] = 0;
         quant_r[cols - 1] = 0;
         int c = 1;
-#if defined(MIPP_SSE)
+#if defined(SBM_HAS_X86_SSE)
         const __m128i mask7 = _mm_set1_epi8(7);
         for (; c <= cols - 1 - 16; c += 16)
         {
@@ -284,6 +285,7 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
     };
     const size_t qstep = quantized_unfiltered.step1();
 
+    #pragma omp parallel for schedule(static) if(rows >= 256)
     for (int r = 1; r < rows - 1; ++r)
     {
         const float *mag_r = magnitude.ptr<float>(r);
@@ -295,7 +297,7 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
         dst_r[cols - 1] = 0;
 
         int c = 1;
-#if defined(MIPP_SSE)
+#if defined(SBM_HAS_X86_SSE)
         const __m128 thresh_v = _mm_set1_ps(threshold);
         for (; c <= cols - 1 - 4; c += 4)
         {
@@ -361,32 +363,138 @@ static void quantizedOrientations(const Mat &src, Mat &magnitude,
     // Compute horizontal and vertical image derivatives on all color channels separately
     static const int KERNEL_SIZE = 7;
     // For some reason cvSmooth/cv::GaussianBlur, cvSobel/cv::Sobel have different defaults for border handling...
-    GaussianBlur(src, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+#ifdef _OPENMP
+    if (src.rows >= 256 && omp_get_max_threads() > 1)
+    {
+        smoothed.create(src.size(), src.type());
+        const int radius = KERNEL_SIZE / 2;
+        const int nt = std::min(omp_get_max_threads(), src.rows / 64);
+        #pragma omp parallel num_threads(nt)
+        {
+            const int tid = omp_get_thread_num();
+            const int r0 = (src.rows * tid) / nt;
+            const int r1 = (src.rows * (tid + 1)) / nt;
+            const int top = std::max(0, r0 - radius);
+            const int bot = std::min(src.rows, r1 + radius);
+            Mat strip_out;
+            GaussianBlur(src.rowRange(top, bot), strip_out, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+            strip_out.rowRange(r0 - top, r1 - top).copyTo(smoothed.rowRange(r0, r1));
+        }
+    }
+    else
+#endif
+    {
+        GaussianBlur(src, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+    }
 
     if(src.channels() == 1){
         Mat &sobel_dx = buffers.sobel_dx, &sobel_dy = buffers.sobel_dy, &sobel_ag = buffers.sobel_ag;
-        Sobel(smoothed, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
-        Sobel(smoothed, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
-        // Fused single-pass squared magnitude retaining exact float multiply-then-add order.
+        sobel_dx.create(src.size(), CV_32F);
+        sobel_dy.create(src.size(), CV_32F);
         magnitude.create(src.size(), CV_32F);
-        for (int r = 0; r < src.rows; ++r)
+        sobel_ag.create(src.size(), CV_32F);
+
+        // Fused single-pass 3x3 Sobel (BORDER_REPLICATE) + squared magnitude on CV_8UC1.
+        // For 8-bit inputs, Sobel outputs are exact integers in [-1020, 1020], so int16
+        // derivatives and float(dx)*float(dx) + float(dy)*float(dy) are bit-exact to CV_32F Sobel.
+        const int rows = smoothed.rows;
+        const int cols = smoothed.cols;
+        #pragma omp parallel for schedule(static) if(rows >= 256)
+        for (int r = 0; r < rows; ++r)
         {
-            const float *dx_r = sobel_dx.ptr<float>(r);
-            const float *dy_r = sobel_dy.ptr<float>(r);
+            const uchar *p0 = smoothed.ptr<uchar>(r > 0 ? r - 1 : 0);
+            const uchar *p1 = smoothed.ptr<uchar>(r);
+            const uchar *p2 = smoothed.ptr<uchar>(r + 1 < rows ? r + 1 : rows - 1);
+            float *dx_r = sobel_dx.ptr<float>(r);
+            float *dy_r = sobel_dy.ptr<float>(r);
             float *mag_r = magnitude.ptr<float>(r);
-            int c = 0;
-#if defined(MIPP_SSE)
-            for (; c <= src.cols - 4; c += 4)
+
+            // Left border (c = 0, BORDER_REPLICATE)
+            if (cols > 0)
             {
-                __m128 x = _mm_loadu_ps(dx_r + c);
-                __m128 y = _mm_loadu_ps(dy_r + c);
-                _mm_storeu_ps(mag_r + c, _mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y)));
+                const int c1 = cols > 1 ? 1 : 0;
+                const float gx = static_cast<float>((p0[c1] - p0[0]) + 2 * (p1[c1] - p1[0]) + (p2[c1] - p2[0]));
+                const float gy = static_cast<float>((p2[0] - p0[0]) + 2 * (p2[0] - p0[0]) + (p2[c1] - p0[c1]));
+                dx_r[0] = gx;
+                dy_r[0] = gy;
+                mag_r[0] = gx * gx + gy * gy;
+            }
+
+            int c = 1;
+#if defined(SBM_HAS_X86_SSE)
+            const __m128i zero = _mm_setzero_si128();
+            for (; c <= cols - 1 - 8; c += 8)
+            {
+                const __m128i a0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0 + c - 1)), zero);
+                const __m128i a1 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0 + c)), zero);
+                const __m128i a2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p0 + c + 1)), zero);
+                const __m128i b0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1 + c - 1)), zero);
+                const __m128i b2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p1 + c + 1)), zero);
+                const __m128i c0 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2 + c - 1)), zero);
+                const __m128i c1 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2 + c)), zero);
+                const __m128i c2 = _mm_unpacklo_epi8(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p2 + c + 1)), zero);
+
+                const __m128i gx16 = _mm_add_epi16(
+                    _mm_add_epi16(_mm_sub_epi16(a2, a0), _mm_sub_epi16(c2, c0)),
+                    _mm_slli_epi16(_mm_sub_epi16(b2, b0), 1));
+                const __m128i gy16 = _mm_add_epi16(
+                    _mm_add_epi16(_mm_sub_epi16(c0, a0), _mm_sub_epi16(c2, a2)),
+                    _mm_slli_epi16(_mm_sub_epi16(c1, a1), 1));
+
+                const __m128i gx_s = _mm_cmpgt_epi16(zero, gx16);
+                const __m128i gy_s = _mm_cmpgt_epi16(zero, gy16);
+                const __m128 gx_lo = _mm_cvtepi32_ps(_mm_unpacklo_epi16(gx16, gx_s));
+                const __m128 gx_hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(gx16, gx_s));
+                const __m128 gy_lo = _mm_cvtepi32_ps(_mm_unpacklo_epi16(gy16, gy_s));
+                const __m128 gy_hi = _mm_cvtepi32_ps(_mm_unpackhi_epi16(gy16, gy_s));
+
+                _mm_storeu_ps(dx_r + c, gx_lo);
+                _mm_storeu_ps(dx_r + c + 4, gx_hi);
+                _mm_storeu_ps(dy_r + c, gy_lo);
+                _mm_storeu_ps(dy_r + c + 4, gy_hi);
+                _mm_storeu_ps(mag_r + c, _mm_add_ps(_mm_mul_ps(gx_lo, gx_lo), _mm_mul_ps(gy_lo, gy_lo)));
+                _mm_storeu_ps(mag_r + c + 4, _mm_add_ps(_mm_mul_ps(gx_hi, gx_hi), _mm_mul_ps(gy_hi, gy_hi)));
             }
 #endif
-            for (; c < src.cols; ++c)
-                mag_r[c] = dx_r[c] * dx_r[c] + dy_r[c] * dy_r[c];
+            for (; c < cols - 1; ++c)
+            {
+                const float gx = static_cast<float>((p0[c + 1] - p0[c - 1]) + 2 * (p1[c + 1] - p1[c - 1]) + (p2[c + 1] - p2[c - 1]));
+                const float gy = static_cast<float>((p2[c - 1] - p0[c - 1]) + 2 * (p2[c] - p0[c]) + (p2[c + 1] - p0[c + 1]));
+                dx_r[c] = gx;
+                dy_r[c] = gy;
+                mag_r[c] = gx * gx + gy * gy;
+            }
+
+            // Right border (c = cols - 1, BORDER_REPLICATE)
+            if (cols > 1)
+            {
+                const int cm1 = cols - 2;
+                const int cl = cols - 1;
+                const float gx = static_cast<float>((p0[cl] - p0[cm1]) + 2 * (p1[cl] - p1[cm1]) + (p2[cl] - p2[cm1]));
+                const float gy = static_cast<float>((p2[cm1] - p0[cm1]) + 2 * (p2[cl] - p0[cl]) + (p2[cl] - p0[cl]));
+                dx_r[cl] = gx;
+                dy_r[cl] = gy;
+                mag_r[cl] = gx * gx + gy * gy;
+            }
         }
-        phase(sobel_dx, sobel_dy, sobel_ag, true);
+
+#ifdef _OPENMP
+        if (rows >= 256 && omp_get_max_threads() > 1)
+        {
+            const int nt = std::min(omp_get_max_threads(), rows / 64);
+            #pragma omp parallel num_threads(nt)
+            {
+                const int tid = omp_get_thread_num();
+                const int r0 = (rows * tid) / nt;
+                const int r1 = (rows * (tid + 1)) / nt;
+                phase(sobel_dx.rowRange(r0, r1), sobel_dy.rowRange(r0, r1), sobel_ag.rowRange(r0, r1), true);
+            }
+        }
+        else
+#endif
+        {
+            phase(sobel_dx, sobel_dy, sobel_ag, true);
+        }
         hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold, &buffers.quantized_unfiltered);
         angle_ori = sobel_ag;
 
@@ -1134,7 +1242,7 @@ static void similarityLocal_64(const std::vector<Mat> &linear_memories, const Te
 *                                                             High-level Detector API                                                                    *
 \****************************************************************************************/
 
-#if defined(MIPP_SSE)
+#if defined(SBM_HAS_X86_SSE)
 static void searchCoarseSSE(
     const std::vector<Mat>& linear_memories, const Template& templ,
     Size size, int T, float threshold,
@@ -1168,10 +1276,87 @@ static void searchCoarseSSE(
 
     const unsigned char* const* sptr = streams.data();
     const int offset = T / 2 + (T % 2 - 1);
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i min_raw_m1 = _mm_set1_epi16(static_cast<short>(min_raw > 0 ? min_raw - 1 : -1));
+    const short min_raw_m1_s = static_cast<short>(min_raw > 0 ? min_raw - 1 : -1);
 
     int j = 0;
+#if defined(SBM_HAS_X86_AVX2)
+    {
+        const __m256i zero256 = _mm256_setzero_si256();
+        const __m256i min_raw_m1_256 = _mm256_set1_epi16(min_raw_m1_s);
+        for (; j <= template_positions - 32; j += 32) {
+            __m256i low = zero256, high = zero256;
+            bool pruned = false;
+            if (valid_count < 64) {
+                __m256i acc8 = zero256;
+                for (std::size_t i = 0; i < valid_count; ++i) {
+                    acc8 = _mm256_add_epi8(acc8, _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(sptr[i] + j)));
+                }
+                low = _mm256_unpacklo_epi8(acc8, zero256);
+                high = _mm256_unpackhi_epi8(acc8, zero256);
+            } else {
+                std::size_t i = 0;
+                while (i < valid_count) {
+                    const std::size_t batch = (valid_count - i < 63) ? (valid_count - i) : 63;
+                    __m256i acc8 = zero256;
+                    for (std::size_t k = 0; k < batch; ++k) {
+                        acc8 = _mm256_add_epi8(acc8, _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(sptr[i + k] + j)));
+                    }
+                    low = _mm256_add_epi16(low, _mm256_unpacklo_epi8(acc8, zero256));
+                    high = _mm256_add_epi16(high, _mm256_unpackhi_epi8(acc8, zero256));
+                    i += batch;
+                    if (i < valid_count) {
+                        const unsigned max_rem = static_cast<unsigned>((valid_count - i) * 4);
+                        if (min_raw > max_rem) {
+                            const unsigned cut = min_raw - max_rem;
+                            if (cut <= 32767) {
+                                const __m256i cut_m1 = _mm256_set1_epi16(static_cast<short>(cut - 1));
+                                const __m256i alive = _mm256_or_si256(
+                                    _mm256_cmpgt_epi16(low, cut_m1),
+                                    _mm256_cmpgt_epi16(high, cut_m1));
+                                if (_mm256_movemask_epi8(alive) == 0) {
+                                    pruned = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (pruned) continue;
+            const __m256i hits = _mm256_or_si256(
+                _mm256_cmpgt_epi16(low, min_raw_m1_256),
+                _mm256_cmpgt_epi16(high, min_raw_m1_256));
+            if (_mm256_movemask_epi8(hits) != 0) {
+                // Note: _mm256_unpacklo/hi_epi8 operates per 128-bit lane:
+                // low[0..7] = bytes 0..7, high[0..7] = bytes 8..15,
+                // low[8..15] = bytes 16..23, high[8..15] = bytes 24..31.
+                alignas(32) unsigned short lo_vals[16], hi_vals[16];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(lo_vals), low);
+                _mm256_store_si256(reinterpret_cast<__m256i*>(hi_vals), high);
+                unsigned short ordered[32];
+                for (int k = 0; k < 8; ++k) {
+                    ordered[k]      = lo_vals[k];
+                    ordered[k + 8]  = hi_vals[k];
+                    ordered[k + 16] = lo_vals[k + 8];
+                    ordered[k + 24] = hi_vals[k + 8];
+                }
+                for (int k = 0; k < 32; ++k) {
+                    if (ordered[k] >= min_raw) {
+                        const int pos = j + k;
+                        const int r = pos / W;
+                        const int c = pos - r * W;
+                        const float score = detail::similarityScore(ordered[k], total_features);
+                        candidates.emplace_back(c * T + offset, r * T + offset, score, class_id, template_id);
+                    }
+                }
+            }
+        }
+    }
+#endif
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i min_raw_m1 = _mm_set1_epi16(min_raw_m1_s);
     for (; j <= template_positions - 16; j += 16) {
         __m128i low = zero, high = zero;
         bool pruned = false;
@@ -1575,7 +1760,7 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
             int lowest_start = static_cast<int>(tp.size() - 1);
             int lowest_T = T_at_level.back();
             const Template &templ = tp[lowest_start];
-#if defined(MIPP_SSE)
+#if defined(SBM_HAS_X86_SSE)
             if (options.fused_local_search && options.direct_8bit_search && threshold >= 0.f && templ.features.size() < 8192)
             {
                 searchCoarseSSE(lowest_lm[0], templ, sizes.back(), lowest_T, threshold,
@@ -1655,7 +1840,7 @@ void Detector::matchClass(const LinearMemoryPyramid &lm_pyramid,
                 const int y = gy * T;
 
                 detail::LocalMaximum best;
-#if defined(MIPP_SSE)
+#if defined(SBM_HAS_X86_SSE)
                 if (options.fused_local_search && options.integer_local_max && size.width / T >= 16) {
                     best = similarityLocalMaximum(lms[0], tp[start], size, T, Point(x, y),
                                                   scratch.local_streams, min_raw_keep);

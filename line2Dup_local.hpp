@@ -6,6 +6,13 @@
 #include <cmath>
 #include <cstddef>
 
+#if !defined(MIPP_NO_INTRINSICS) && (defined(MIPP_SSE) || defined(MIPP_AVX) || defined(MIPP_AVX512))
+#define SBM_HAS_X86_SSE 1
+#endif
+#if !defined(MIPP_NO_INTRINSICS) && defined(MIPP_AVX2)
+#define SBM_HAS_X86_AVX2 1
+#endif
+
 namespace line2Dup {
 namespace detail {
 
@@ -51,7 +58,7 @@ inline LocalMaximum localMaximum16x16(const unsigned char* const* streams,
     for (int row = 0; row < 16; ++row) {
         const std::ptrdiff_t row_off = static_cast<std::ptrdiff_t>(row) * row_stride;
         const unsigned required = best.raw + 1 > min_raw_keep ? best.raw + 1 : min_raw_keep;
-#if defined(MIPP_SSE)
+#if defined(SBM_HAS_X86_SSE)
         const __m128i zero = _mm_setzero_si128();
         __m128i low = zero, high = zero;
         bool pruned = false;
